@@ -1,32 +1,63 @@
 # Manufacturing QA Workbench Approach
 
-## Goal
+## Objective
 
-Predict whether an operator request is likely to be approved by QA and QR before the request moves forward in the deviation workflow.
+Predict whether an operator continuation request is likely to be approved or rejected before QA and QR issue the final disposition.
 
-## Why the approach is deterministic
+## System flow
 
-The prediction engine uses:
+```mermaid
+flowchart LR
+    A["Operator CSV"] --> B["React Intake UI"]
+    B --> C["FastAPI /predict"]
+    D["Historical CSV"] --> E["FastAPI /train"]
+    E --> F["scikit-learn model"]
+    C --> F
+    G["SOP JSON"] --> C
+    C --> H["Prediction + approver route"]
+    H --> I["SQLite history"]
+    J["QA / QR review"] --> K["/history/{id}/decision"]
+    K --> I
+    I --> L["History and audit views"]
+```
 
-- proxy SOP thresholds
-- maintenance and remaining useful life rules
-- process drift rules for vibration, temperature, current, and pressure
-- evidence and justification completeness checks
-- approval routing rules for Production, QA, QR, Engineering, and EHS
+## Decision strategy
 
-It does not use any LLM or probabilistic model at runtime.
+The backend uses two layers together:
 
-## Role of historical labels
+1. **Machine learning layer**
+   - trains on historical `failure_within_24h`
+   - generates a failure probability for each uploaded operator row
+   - uses only live telemetry and machine context as features
 
-If the uploaded CSV contains `failure_within_24h`, the system uses it only as a validation metric to show how often risky historical rows would have been routed to controlled review. It is not used as an input to the prediction itself.
+2. **SOP policy layer**
+   - reads `backend/config/sop_metrics.json`
+   - applies threshold bands for vibration, temperature, current, pressure, maintenance age, and RUL
+   - adds evidence, justification, and requested-action rules
+   - determines required approvers and recommended controls
 
-## Outputs
+The final disposition combines both:
 
-Each request produces:
+- SOP risk score
+- ML failure probability
+- routing severity
+- contextual controls and evidence completeness
 
-- predicted disposition
-- quality, safety, and delivery risk scores
-- approval likelihood
-- required approvers
-- rule trace
-- required controls
+## Stored history
+
+Each scored request is persisted with:
+
+- original operator input payload
+- prediction payload
+- model version
+- SOP version
+- reviewer role
+- final QA or QR decision
+- decision reason and control notes
+
+## Why this is maintainable
+
+- React owns presentation and workflow state.
+- FastAPI owns training, scoring, config, and persistence.
+- SOP thresholds live in JSON instead of hard-coded UI logic.
+- Tests cover both frontend helpers and backend prediction plus history flows.

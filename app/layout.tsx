@@ -17,7 +17,7 @@ const mono = IBM_Plex_Mono({
 export const metadata: Metadata = {
   title: "Manufacturing QA Workbench",
   description:
-    "Deterministic SOP-based approval workbench for manufacturing deviation review.",
+    "Fullstack manufacturing QA approval workbench with a React frontend, Python ML backend, SOP JSON controls, and review history.",
 };
 
 export default function RootLayout({

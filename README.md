@@ -1,121 +1,119 @@
 # Manufacturing QA Workbench
 
-Deterministic manufacturing deviation screening and QA/QR approval review built with Next.js.
+Fullstack manufacturing approval system with:
 
-This repository is a clean standalone version of the manufacturing approval flow, extracted from a larger application so it can be shared, reviewed, and deployed independently.
+- React and Next.js for the review UI
+- FastAPI and scikit-learn for training and prediction
+- a JSON SOP file for plant thresholds, routes, and control logic
+- SQLite history for operator inputs, predictions, and QA decisions
 
-## What it does
+This repository is intentionally not built with Streamlit or Gradio.
 
-- accepts operator telemetry as CSV input
-- applies a rule-based SOP and safety screening
-- predicts one of:
-  - `Likely Approve`
-  - `Proceed with Conditions`
-  - `Likely Reject`
-- lets QA or QR record the final decision
-- exports both screening results and review decisions as CSV
+## What the app does
 
-## Important design choice
+1. Operator uploads a maintenance or telemetry CSV.
+2. Python trains on historical `failure_within_24h` labels.
+3. The backend combines ML failure probability with SOP JSON rules.
+4. The UI predicts:
+   - `Likely Approve`
+   - `Proceed with Conditions`
+   - `Likely Reject`
+5. QA or QR records the final decision and supporting rationale.
+6. Every request is stored with input payload, prediction payload, and final decision.
 
-This app is intentionally **not** built with Streamlit or Gradio.
+## Stack
 
-It uses:
+- Next.js 16
+- React 19
+- TypeScript
+- FastAPI
+- scikit-learn
+- SQLite
+- Papaparse
+- Vitest
+- Python `unittest`
 
-- **Next.js App Router**
-- **React**
-- **TypeScript**
-- **Papaparse** for CSV parsing
-- **Vitest** for rule-engine tests
-
-## Why this is explainable
-
-The screening engine is fully deterministic and document-based.
-
-It checks:
-
-- vibration
-- motor temperature
-- current draw
-- pressure level
-- hours since maintenance
-- remaining useful life
-- evidence completeness
-- operator justification completeness
-
-Every result includes:
-
-- risk scores
-- predicted disposition
-- required approvers
-- rule trace
-- recommended controls
-
-## Project structure
+## Key folders
 
 ```text
 app/
-  api/evaluate/route.ts      # API route for CSV evaluation
-  page.tsx                   # App entry
-  page-client.tsx            # Main workbench UI
+  page.tsx
+  page-client.tsx
+  globals.css
+backend/
+  app/
+    main.py
+    ml.py
+    database.py
+    schemas.py
+    config_loader.py
+  config/
+    sop_metrics.json
+  data/
+    predictive_maintenance_v3.csv
+  tests/
+    test_backend.py
 lib/
-  approval-engine.ts         # Deterministic SOP screening engine
-  approval-engine.test.ts    # Unit tests
-  csv.ts                     # CSV parse / export helpers
+  api.ts
+  csv.ts
+  types.ts
+  workbench.ts
 docs/
-  APPROACH.md                # Short design explanation
+  APPROACH.md
 ```
 
-## Quick start
+## Run locally
 
 ```bash
 npm install
 npm run dev
 ```
 
-Open:
+`npm run dev` starts both layers and auto-creates `backend/.venv` if needed.
 
-[http://localhost:3000](http://localhost:3000)
+Default local URLs:
 
-## Test and lint
+- Frontend: [http://localhost:3000](http://localhost:3000)
+- Backend: [http://localhost:8000](http://localhost:8000)
+
+If those ports are busy, override them:
+
+```bash
+FRONTEND_PORT=3100 BACKEND_PORT=8001 NEXT_PUBLIC_API_BASE_URL=http://localhost:8001 npm run dev
+```
+
+## Quality checks
 
 ```bash
 npm run lint
+npm run typecheck
 npm run test
+npm run build
 ```
 
-## Example input columns
+## Backend API
 
-The workbench expects CSV fields similar to:
+- `GET /health`
+- `GET /config`
+- `PUT /config`
+- `GET /model/summary`
+- `POST /train`
+- `POST /predict`
+- `GET /history`
+- `GET /history/{history_id}`
+- `POST /history/{history_id}/decision`
+
+## Input columns
+
+Expected telemetry columns:
 
 ```text
 timestamp,machine_id,machine_type,vibration_rms,temperature_motor,current_phase_avg,pressure_level,rpm,operating_mode,hours_since_maintenance,ambient_temp,rul_hours,failure_within_24h,failure_type,estimated_repair_cost
 ```
 
-## API usage
-
-POST `/api/evaluate`
-
-Example payload:
-
-```json
-{
-  "csvText": "timestamp,machine_id,machine_type,...",
-  "context": {
-    "plant": "Plant-01",
-    "line": "Line-A",
-    "batchId": "BATCH-101",
-    "productFamily": "Valve",
-    "requestedDurationHours": 4,
-    "evidenceAttached": true,
-    "operatorJustification": "Operator requests limited continuation while maintenance team prepares intervention.",
-    "requestedAction": "continue_batch"
-  },
-  "includeRows": true
-}
-```
-
 ## Notes
 
-- `failure_within_24h` is used only for validation metrics, not as a prediction feature.
-- QA and QR can override the predicted outcome and record the final decision.
-- This is a proxy SOP implementation and should be reviewed by real plant SMEs before production use.
+- `failure_within_24h` is used as the supervised training label.
+- `failure_type` is stored for traceability but not used as a live prediction feature.
+- SOP routing and thresholds live in `backend/config/sop_metrics.json`.
+- QA history is persisted in `backend/storage/history.db`.

@@ -3,41 +3,42 @@
 import { startTransition, useDeferredValue, useEffect, useState } from "react";
 
 import {
-  APPROVER_ROUTE_MATRIX,
+  API_BASE_URL,
+  fetchConfig,
+  fetchHistory,
+  fetchHistoryItem,
+  fetchModelSummary,
+  predictBatch,
+  saveConfig,
+  saveDecision,
+  trainModel,
+} from "@/lib/api";
+import { unparseCsv } from "@/lib/csv";
+import type {
+  FinalDecision,
+  HistoryDetail,
+  HistoryItem,
+  ModelSummary,
+  OperatorContext,
+  PredictResponse,
+  PredictionDisposition,
+  PredictionRow,
+  QaDecisionPayload,
+  ReviewerRole,
+  SopConfig,
+} from "@/lib/types";
+import {
+  buildHistoryExportRows,
+  buildPredictionExportRows,
   DEFAULT_OPERATOR_CONTEXT,
   FINAL_DECISION_OPTIONS,
+  getPillClass,
   PREDICTION_ORDER,
-  RULEBOOK_ROWS,
-  type EvaluationRun,
-  type FinalDecision,
-  type OperatorContext,
-} from "@/lib/approval-engine";
-import { unparseCsv } from "@/lib/csv";
+  predictionToDefaultDecision,
+} from "@/lib/workbench";
 
-type TabKey = "workbench" | "review" | "plan" | "docs";
-type FilterValue = "all" | "Likely Approve" | "Proceed with Conditions" | "Likely Reject";
-
-interface EvaluateApiResponse extends EvaluationRun {
-  evaluatedAt: string;
-}
-
-interface ReviewLogEntry {
-  requestId: string;
-  reviewerRole: "QA Reviewer" | "QR Reviewer";
-  finalDecision: FinalDecision;
-  decisionReason: string;
-  conditionsOrControls: string;
-  predictedDisposition: string;
-  overallRiskScore: number;
-}
-
-function getPillClass(value: string) {
-  if (value === "Likely Reject" || value === "Reject") return "pill reject";
-  if (value === "Proceed with Conditions" || value === "Approve with conditions") {
-    return "pill review";
-  }
-  return "pill approve";
-}
+type TabKey = "workbench" | "review" | "history" | "policy";
+type FilterValue = "all" | PredictionDisposition;
 
 function downloadCsv(filename: string, csvText: string) {
   const blob = new Blob([csvText], { type: "text/csv;charset=utf-8" });
@@ -49,145 +50,288 @@ function downloadCsv(filename: string, csvText: string) {
   URL.revokeObjectURL(url);
 }
 
+function formatDate(value: string | undefined) {
+  if (!value) return "—";
+  return new Date(value).toLocaleString();
+}
+
+function formatNumber(value: number | null | undefined, digits = 2) {
+  if (value === null || value === undefined || Number.isNaN(value)) return "—";
+  return value.toFixed(digits);
+}
+
+function formatRatio(value: number | null | undefined) {
+  if (value === null || value === undefined) return "—";
+  return `${Math.round(value * 100)}%`;
+}
+
 export function ManufacturingQaWorkbench() {
   const [activeTab, setActiveTab] = useState<TabKey>("workbench");
-  const [file, setFile] = useState<File | null>(null);
+  const [operatorFile, setOperatorFile] = useState<File | null>(null);
+  const [trainingFile, setTrainingFile] = useState<File | null>(null);
   const [context, setContext] = useState<OperatorContext>(DEFAULT_OPERATOR_CONTEXT);
-  const [reviewerRole, setReviewerRole] = useState<"QA Reviewer" | "QR Reviewer">(
-    "QA Reviewer",
-  );
   const [filter, setFilter] = useState<FilterValue>("all");
-  const [isEvaluating, setIsEvaluating] = useState(false);
-  const [evaluation, setEvaluation] = useState<EvaluateApiResponse | null>(null);
-  const [selectedRequestId, setSelectedRequestId] = useState("");
+  const [evaluation, setEvaluation] = useState<PredictResponse | null>(null);
+  const [modelSummary, setModelSummary] = useState<ModelSummary | null>(null);
+  const [config, setConfig] = useState<SopConfig | null>(null);
+  const [configEditor, setConfigEditor] = useState("");
+  const [historyItems, setHistoryItems] = useState<HistoryItem[]>([]);
+  const [historyDetail, setHistoryDetail] = useState<HistoryDetail | null>(null);
+  const [selectedHistoryId, setSelectedHistoryId] = useState("");
+  const [reviewerRole, setReviewerRole] = useState<ReviewerRole>("QA Reviewer");
   const [finalDecision, setFinalDecision] = useState<FinalDecision>("Approve");
   const [decisionReason, setDecisionReason] = useState("");
   const [conditionsOrControls, setConditionsOrControls] = useState("");
-  const [reviewLog, setReviewLog] = useState<ReviewLogEntry[]>([]);
   const [statusMessage, setStatusMessage] = useState(
-    "Upload the operator CSV and run the SOP screening.",
+    "Booting the Python ML backend and loading SOP configuration.",
   );
+  const [isPredicting, setIsPredicting] = useState(false);
+  const [isTraining, setIsTraining] = useState(false);
+  const [isSavingConfig, setIsSavingConfig] = useState(false);
+  const [isSavingDecision, setIsSavingDecision] = useState(false);
+  const [isLoadingHistoryDetail, setIsLoadingHistoryDetail] = useState(false);
 
   const deferredEvaluation = useDeferredValue(evaluation);
   const rows = deferredEvaluation?.rows ?? [];
   const filteredRows = rows.filter((row) =>
-    filter === "all" ? true : row.predictedDisposition === filter,
+    filter === "all" ? true : row.predicted_disposition === filter,
   );
   const rankedRows = [...filteredRows].sort(
-    (left, right) => right.overallRiskScore - left.overallRiskScore,
+    (left, right) => right.overall_risk_score - left.overall_risk_score,
   );
   const selectedRow =
-    rows.find((row) => row.requestId === selectedRequestId) ?? rankedRows[0] ?? null;
+    rows.find((row) => row.history_id === selectedHistoryId) ?? rankedRows[0] ?? null;
+  const activePrediction = selectedRow ?? historyDetail?.prediction_payload ?? null;
+
+  function primeReviewForm(
+    prediction: PredictionRow,
+    qaDecision: QaDecisionPayload | null = null,
+  ) {
+    if (qaDecision) {
+      setReviewerRole(qaDecision.reviewer_role);
+      setFinalDecision(qaDecision.final_decision);
+      setDecisionReason(qaDecision.decision_reason);
+      setConditionsOrControls(qaDecision.conditions_or_controls);
+      return;
+    }
+
+    setReviewerRole("QA Reviewer");
+    setFinalDecision(predictionToDefaultDecision(prediction.predicted_disposition));
+    setDecisionReason(prediction.trigger_reasons.join("\n"));
+    setConditionsOrControls(prediction.recommended_controls.join("\n"));
+  }
+
+  async function refreshHistory() {
+    const response = await fetchHistory(80);
+    setHistoryItems(response.items);
+  }
+
+  useEffect(() => {
+    let cancelled = false;
+
+    async function loadInitialState() {
+      try {
+        const [configResponse, modelResponse, historyResponse] = await Promise.all([
+          fetchConfig(),
+          fetchModelSummary(),
+          fetchHistory(80),
+        ]);
+
+        if (cancelled) return;
+
+        setConfig(configResponse.config);
+        setConfigEditor(JSON.stringify(configResponse.config, null, 2));
+        setModelSummary(modelResponse.model_summary);
+        setHistoryItems(historyResponse.items);
+        setStatusMessage(
+          `Backend ready at ${API_BASE_URL}. Current model version: ${modelResponse.model_summary.model_version ?? "not trained yet"}.`,
+        );
+      } catch (error) {
+        if (cancelled) return;
+        setStatusMessage(
+          error instanceof Error
+            ? error.message
+            : "Failed to load the fullstack approval workbench.",
+        );
+      }
+    }
+
+    loadInitialState();
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
     if (!selectedRow) return;
-    setSelectedRequestId(selectedRow.requestId);
-    setFinalDecision(
-      selectedRow.predictedDisposition === "Likely Reject"
-        ? "Reject"
-        : selectedRow.predictedDisposition === "Proceed with Conditions"
-          ? "Approve with conditions"
-          : "Approve",
-    );
-    setDecisionReason(selectedRow.triggerReasons.join("\n"));
-    setConditionsOrControls(selectedRow.recommendedControls.join("\n"));
+    setSelectedHistoryId(selectedRow.history_id);
+    primeReviewForm(selectedRow);
   }, [selectedRow]);
 
-  async function handleEvaluate() {
-    if (!file) {
-      setStatusMessage("Choose a CSV file before running the screening.");
+  async function handlePredict() {
+    if (!operatorFile) {
+      setStatusMessage("Choose an operator CSV before running prediction.");
       return;
     }
 
-    setIsEvaluating(true);
-    setStatusMessage("Running deterministic SOP screening...");
+    setIsPredicting(true);
+    setStatusMessage("Scoring operator requests with the Python approval model.");
 
     try {
-      const csvText = await file.text();
-      const response = await fetch("/api/evaluate", {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-        },
-        body: JSON.stringify({
-          csvText,
-          context,
-          includeRows: true,
-        }),
+      const csvText = await operatorFile.text();
+      const data = await predictBatch({
+        csv_text: csvText,
+        source_name: operatorFile.name,
+        context,
+        persist_history: true,
       });
-
-      const data = (await response.json()) as
-        | EvaluateApiResponse
-        | { error: string };
-
-      if (!response.ok || "error" in data) {
-        throw new Error("error" in data ? data.error : "Failed to evaluate CSV.");
-      }
 
       startTransition(() => {
         setEvaluation(data);
-        setSelectedRequestId(data.rows[0]?.requestId ?? "");
+        setHistoryDetail(null);
+        setSelectedHistoryId(data.rows[0]?.history_id ?? "");
         setActiveTab("workbench");
       });
 
+      setModelSummary(data.model_summary);
+      await refreshHistory();
       setStatusMessage(
-        `Screened ${data.summary.totalRequests} requests at ${new Date(data.evaluatedAt).toLocaleTimeString()}.`,
+        `Scored ${data.summary.total_requests} requests. ${data.summary.counts["Likely Reject"]} were flagged as likely reject.`,
       );
     } catch (error) {
       setStatusMessage(
-        error instanceof Error ? error.message : "Failed to evaluate the CSV.",
+        error instanceof Error
+          ? error.message
+          : "Prediction failed for the current operator batch.",
       );
     } finally {
-      setIsEvaluating(false);
+      setIsPredicting(false);
     }
   }
 
-  function handleCaptureDecision() {
-    if (!selectedRow) {
-      setStatusMessage("Inspect a request before recording a QA or QR decision.");
+  async function handleTrain() {
+    setIsTraining(true);
+    setStatusMessage("Training the Python model on maintenance history.");
+
+    try {
+      const csvText = trainingFile ? await trainingFile.text() : undefined;
+      const response = await trainModel({
+        csv_text: csvText,
+        source_name: trainingFile?.name ?? "predictive_maintenance_v3.csv",
+      });
+      setModelSummary(response.model_summary);
+      setActiveTab("policy");
+      setStatusMessage(
+        `Model retrained on ${response.model_summary.sample_count} labeled rows from ${response.model_summary.training_source}.`,
+      );
+    } catch (error) {
+      setStatusMessage(
+        error instanceof Error
+          ? error.message
+          : "Training failed for the selected historical dataset.",
+      );
+    } finally {
+      setIsTraining(false);
+    }
+  }
+
+  async function handleOpenHistory(historyId: string) {
+    setIsLoadingHistoryDetail(true);
+    setSelectedHistoryId(historyId);
+    setStatusMessage(`Loading history item ${historyId}.`);
+
+    try {
+      const response = await fetchHistoryItem(historyId);
+      setHistoryDetail(response.item);
+      primeReviewForm(response.item.prediction_payload, response.item.qa_decision_payload);
+      setActiveTab("history");
+      setStatusMessage(`Loaded history item ${response.item.request_id}.`);
+    } catch (error) {
+      setStatusMessage(
+        error instanceof Error ? error.message : "Failed to load history detail.",
+      );
+    } finally {
+      setIsLoadingHistoryDetail(false);
+    }
+  }
+
+  async function handleSaveDecision() {
+    if (!activePrediction) {
+      setStatusMessage("Select a scored request before saving a QA decision.");
       return;
     }
 
-    setReviewLog((current) => [
-      {
-        requestId: selectedRow.requestId,
-        reviewerRole,
-        finalDecision,
-        decisionReason: decisionReason.trim(),
-        conditionsOrControls: conditionsOrControls.trim(),
-        predictedDisposition: selectedRow.predictedDisposition,
-        overallRiskScore: selectedRow.overallRiskScore,
-      },
-      ...current,
-    ]);
+    setIsSavingDecision(true);
+    setStatusMessage(`Saving ${reviewerRole} decision for ${activePrediction.request_id}.`);
 
-    setStatusMessage(
-      `Recorded ${reviewerRole} decision for ${selectedRow.requestId}.`,
-    );
-    setActiveTab("review");
+    try {
+      const response = await saveDecision({
+        history_id: activePrediction.history_id,
+        reviewer_role: reviewerRole,
+        final_decision: finalDecision,
+        decision_reason: decisionReason.trim(),
+        conditions_or_controls: conditionsOrControls.trim(),
+      });
+
+      setHistoryDetail(response.item);
+      await refreshHistory();
+      setActiveTab("review");
+      setStatusMessage(
+        `Stored ${finalDecision} for ${response.item.request_id} from ${reviewerRole}.`,
+      );
+    } catch (error) {
+      setStatusMessage(
+        error instanceof Error ? error.message : "Failed to store the QA decision.",
+      );
+    } finally {
+      setIsSavingDecision(false);
+    }
+  }
+
+  async function handleSaveConfig() {
+    setIsSavingConfig(true);
+    setStatusMessage("Saving SOP JSON to the Python backend.");
+
+    try {
+      const nextConfig = JSON.parse(configEditor) as SopConfig;
+      const response = await saveConfig(nextConfig);
+      setConfig(response.config);
+      setConfigEditor(JSON.stringify(response.config, null, 2));
+      setStatusMessage(`Saved SOP config version ${response.config.metadata.version}.`);
+    } catch (error) {
+      setStatusMessage(
+        error instanceof Error
+          ? error.message
+          : "Failed to save the SOP configuration JSON.",
+      );
+    } finally {
+      setIsSavingConfig(false);
+    }
   }
 
   return (
     <main className="shell">
       <section className="hero">
-        <span className="hero-topline">Rule-based approval agent | No LLM</span>
+        <span className="hero-topline">React frontend | Python ML backend</span>
         <div className="hero-layout">
           <div className="stack">
             <h1>Manufacturing QA Approval Workbench</h1>
             <p>
-              A standalone Next.js workbench for operator telemetry intake, SOP
-              screening, QA prediction, and QR-controlled final release decisions.
-              The decision path is deterministic and based only on proxy SOP and
-              safety rules.
+              A fullstack review flow for operator telemetry intake, ML-backed
+              approval prediction, SOP JSON policy control, and QA or QR final
+              disposition logging. The browser handles the review experience while
+              FastAPI, scikit-learn, and SQLite handle training, scoring, and audit
+              history.
             </p>
           </div>
           <aside className="hero-card">
-            <h2>What this repo shows</h2>
+            <h2>What runs in this branch</h2>
             <ol>
-              <li>Operator uploads a CSV request from the shop floor.</li>
-              <li>The screening agent checks process and maintenance thresholds.</li>
-              <li>QA sees predicted approve, condition, or reject status.</li>
-              <li>QR can approve, reject, or send back with an audit trail.</li>
+              <li>Operators upload telemetry CSV for a production request.</li>
+              <li>Python trains on historical maintenance failures.</li>
+              <li>The SOP JSON adds rule thresholds and route controls.</li>
+              <li>QA and QR decisions are persisted with full request history.</li>
             </ol>
           </aside>
         </div>
@@ -196,26 +340,43 @@ export function ManufacturingQaWorkbench() {
       <section className="layout-grid">
         <div className="panel panel-strong">
           <header className="panel-header">
-            <h2 className="panel-title">Operator Intake</h2>
+            <h2 className="panel-title">Control Tower</h2>
             <p className="panel-copy">
-              Treat each CSV row as an operator continuation or deviation request.
-              The additional fields below simulate the batch context required by QA.
+              Upload operator input, refresh the machine-learning model, and define
+              the batch context that will be stored with each prediction.
             </p>
           </header>
+
           <div className="panel-body stack">
-            <div className="field">
-              <label htmlFor="csv-file">Operator CSV</label>
-              <input
-                id="csv-file"
-                className="input"
-                type="file"
-                accept=".csv,text/csv"
-                onChange={(event) => setFile(event.target.files?.[0] ?? null)}
-              />
-              <p className="micro-copy">
-                Expected fields include machine telemetry such as vibration,
-                temperature, pressure, maintenance age, and RUL.
-              </p>
+            <div className="subpanel stack">
+              <div className="field">
+                <label htmlFor="operator-file">Operator Request CSV</label>
+                <input
+                  id="operator-file"
+                  className="input"
+                  type="file"
+                  accept=".csv,text/csv"
+                  onChange={(event) => setOperatorFile(event.target.files?.[0] ?? null)}
+                />
+                <p className="micro-copy">
+                  Use the operator batch file for live scoring and approval review.
+                </p>
+              </div>
+
+              <div className="field">
+                <label htmlFor="training-file">Historical Training CSV</label>
+                <input
+                  id="training-file"
+                  className="input"
+                  type="file"
+                  accept=".csv,text/csv"
+                  onChange={(event) => setTrainingFile(event.target.files?.[0] ?? null)}
+                />
+                <p className="micro-copy">
+                  Optional. If omitted, the backend retrains using the bundled
+                  `predictive_maintenance_v3.csv` dataset.
+                </p>
+              </div>
             </div>
 
             <div className="field-grid">
@@ -226,13 +387,11 @@ export function ManufacturingQaWorkbench() {
                   className="input"
                   value={context.plant}
                   onChange={(event) =>
-                    setContext((current) => ({
-                      ...current,
-                      plant: event.target.value,
-                    }))
+                    setContext((current) => ({ ...current, plant: event.target.value }))
                   }
                 />
               </div>
+
               <div className="field">
                 <label htmlFor="line">Line</label>
                 <input
@@ -240,70 +399,69 @@ export function ManufacturingQaWorkbench() {
                   className="input"
                   value={context.line}
                   onChange={(event) =>
-                    setContext((current) => ({
-                      ...current,
-                      line: event.target.value,
-                    }))
+                    setContext((current) => ({ ...current, line: event.target.value }))
                   }
                 />
               </div>
+
               <div className="field">
                 <label htmlFor="batch-id">Batch ID</label>
                 <input
                   id="batch-id"
                   className="input"
-                  value={context.batchId}
+                  value={context.batch_id}
                   onChange={(event) =>
                     setContext((current) => ({
                       ...current,
-                      batchId: event.target.value,
+                      batch_id: event.target.value,
                     }))
                   }
                 />
               </div>
+
               <div className="field">
                 <label htmlFor="product-family">Product Family</label>
                 <input
                   id="product-family"
                   className="input"
-                  value={context.productFamily}
+                  value={context.product_family}
                   onChange={(event) =>
                     setContext((current) => ({
                       ...current,
-                      productFamily: event.target.value,
+                      product_family: event.target.value,
                     }))
                   }
                 />
               </div>
+
               <div className="field">
                 <label htmlFor="duration">Requested Duration (hours)</label>
                 <input
                   id="duration"
                   className="input"
                   type="number"
-                  min={1}
-                  max={24}
-                  value={context.requestedDurationHours}
+                  min={0}
+                  step={0.5}
+                  value={context.requested_duration_hours}
                   onChange={(event) =>
                     setContext((current) => ({
                       ...current,
-                      requestedDurationHours:
-                        Number(event.target.value) ||
-                        DEFAULT_OPERATOR_CONTEXT.requestedDurationHours,
+                      requested_duration_hours: Number(event.target.value) || 0,
                     }))
                   }
                 />
               </div>
+
               <div className="field">
                 <label htmlFor="requested-action">Requested Action</label>
                 <select
                   id="requested-action"
                   className="select"
-                  value={context.requestedAction}
+                  value={context.requested_action}
                   onChange={(event) =>
                     setContext((current) => ({
                       ...current,
-                      requestedAction: event.target.value as OperatorContext["requestedAction"],
+                      requested_action: event.target.value as OperatorContext["requested_action"],
                     }))
                   }
                 >
@@ -315,52 +473,59 @@ export function ManufacturingQaWorkbench() {
               </div>
             </div>
 
-            <div className="field">
-              <label htmlFor="operator-justification">Operator Justification</label>
-              <textarea
-                id="operator-justification"
-                className="textarea"
-                value={context.operatorJustification}
+            <div className="evidence-toggle">
+              <div className="toggle-copy">
+                <strong>Evidence Package Attached</strong>
+                <span className="micro-copy">
+                  Toggle whether the operator submitted screenshots, batch notes, or
+                  containment evidence.
+                </span>
+              </div>
+              <input
+                type="checkbox"
+                checked={context.evidence_attached}
                 onChange={(event) =>
                   setContext((current) => ({
                     ...current,
-                    operatorJustification: event.target.value,
+                    evidence_attached: event.target.checked,
                   }))
                 }
               />
             </div>
 
-            <div className="evidence-toggle">
-              <div className="toggle-copy">
-                <strong>Supporting evidence attached</strong>
-                <p className="micro-copy">
-                  Missing evidence forces review before approval.
-                </p>
-              </div>
-              <button
-                className={`button ${context.evidenceAttached ? "" : "ghost"}`}
-                type="button"
-                onClick={() =>
+            <div className="field">
+              <label htmlFor="justification">Operator Justification</label>
+              <textarea
+                id="justification"
+                className="textarea"
+                value={context.operator_justification}
+                onChange={(event) =>
                   setContext((current) => ({
                     ...current,
-                    evidenceAttached: !current.evidenceAttached,
+                    operator_justification: event.target.value,
                   }))
                 }
-              >
-                {context.evidenceAttached ? "Attached" : "Missing"}
-              </button>
+              />
             </div>
 
             <div className="button-row">
-              <button className="button" onClick={handleEvaluate} disabled={!file || isEvaluating}>
-                {isEvaluating ? "Running screening..." : "Run SOP Screening"}
+              <button className="button" disabled={isPredicting} onClick={handlePredict}>
+                {isPredicting ? "Scoring..." : "Run Prediction"}
+              </button>
+              <button className="button secondary" disabled={isTraining} onClick={handleTrain}>
+                {isTraining ? "Training..." : "Retrain Model"}
               </button>
               <button
-                className="button secondary"
-                type="button"
-                onClick={() => setActiveTab("docs")}
+                className="button ghost"
+                disabled={rows.length === 0}
+                onClick={() =>
+                  downloadCsv(
+                    "prediction-results.csv",
+                    unparseCsv(buildPredictionExportRows(rows)),
+                  )
+                }
               >
-                View SOP bands
+                Export Predictions
               </button>
             </div>
 
@@ -368,136 +533,111 @@ export function ManufacturingQaWorkbench() {
               <strong>Status</strong>
               <span>{statusMessage}</span>
             </div>
+
+            <p className="micro-copy">
+              Frontend calls: <code>{API_BASE_URL}</code>
+            </p>
           </div>
         </div>
 
         <div className="right-stack">
-          {evaluation ? (
-            <>
-              <div className="stat-grid">
-                <div className="stat-card">
-                  <div className="stat-label">Likely approve</div>
-                  <div className="stat-value">
-                    {evaluation.summary.counts["Likely Approve"]}
-                  </div>
-                </div>
-                <div className="stat-card">
-                  <div className="stat-label">Proceed with conditions</div>
-                  <div className="stat-value">
-                    {evaluation.summary.counts["Proceed with Conditions"]}
-                  </div>
-                </div>
-                <div className="stat-card">
-                  <div className="stat-label">Likely reject</div>
-                  <div className="stat-value">
-                    {evaluation.summary.counts["Likely Reject"]}
-                  </div>
-                </div>
-                <div className="stat-card">
-                  <div className="stat-label">Average risk score</div>
-                  <div className="stat-value">{evaluation.summary.averageRiskScore}</div>
-                </div>
+          <div className="stat-grid">
+            <article className="stat-card">
+              <span className="stat-label">Latest Batch</span>
+              <div className="stat-value">
+                {evaluation?.summary.total_requests ?? historyItems.length ?? 0}
               </div>
+            </article>
+            <article className="stat-card">
+              <span className="stat-label">Average Risk</span>
+              <div className="stat-value">
+                {evaluation ? Math.round(evaluation.summary.average_risk_score) : "—"}
+              </div>
+            </article>
+            <article className="stat-card">
+              <span className="stat-label">Training Rows</span>
+              <div className="stat-value">{modelSummary?.sample_count ?? 0}</div>
+            </article>
+            <article className="stat-card">
+              <span className="stat-label">QA Feedback</span>
+              <div className="stat-value">{modelSummary?.feedback_rows ?? 0}</div>
+            </article>
+          </div>
 
-              <div className="summary-grid">
-                <div className="panel">
-                  <header className="panel-header">
-                    <h2 className="panel-title">Screening Summary</h2>
-                    <p className="panel-copy">
-                      Counts below come from the deterministic rule engine. The bars
-                      show the distribution of likely outcomes across the uploaded
-                      operator requests.
-                    </p>
-                  </header>
-                  <div className="panel-body bar-stack">
-                    {PREDICTION_ORDER.map((prediction) => {
-                      const count = evaluation.summary.counts[prediction];
-                      const percentage = evaluation.summary.totalRequests
-                        ? (count / evaluation.summary.totalRequests) * 100
-                        : 0;
+          <div className="panel">
+            <header className="panel-header">
+              <div className="tabs">
+                {[
+                  ["workbench", "Workbench"],
+                  ["review", "Review"],
+                  ["history", "History"],
+                  ["policy", "Policy"],
+                ].map(([value, label]) => (
+                  <button
+                    key={value}
+                    className={`tab-button ${activeTab === value ? "active" : ""}`}
+                    onClick={() => setActiveTab(value as TabKey)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+              <h2 className="panel-title">Approval Operations</h2>
+            </header>
 
-                      return (
-                        <div className="bar-row" key={prediction}>
-                          <div className="bar-head">
-                            <span>{prediction}</span>
-                            <span>{count} requests</span>
+            <div className="panel-body">
+              {activeTab === "workbench" ? (
+                <div className="stack">
+                  {evaluation ? (
+                    <>
+                      <div className="summary-grid">
+                        <div className="subpanel bar-stack">
+                          {PREDICTION_ORDER.map((disposition) => {
+                            const count = evaluation.summary.counts[disposition] ?? 0;
+                            const ratio =
+                              evaluation.summary.total_requests > 0
+                                ? (count / evaluation.summary.total_requests) * 100
+                                : 0;
+
+                            return (
+                              <div key={disposition} className="bar-row">
+                                <div className="bar-head">
+                                  <span>{disposition}</span>
+                                  <strong>{count}</strong>
+                                </div>
+                                <div className="progress">
+                                  <span style={{ width: `${ratio}%` }} />
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+
+                        <div className="subpanel mini-grid">
+                          <div className="mini-row">
+                            <span>Model version</span>
+                            <strong>{evaluation.model_summary.model_version ?? "—"}</strong>
                           </div>
-                          <div className="progress">
-                            <span style={{ width: `${percentage}%` }} />
+                          <div className="mini-row">
+                            <span>Average failure probability</span>
+                            <strong>{formatRatio(evaluation.summary.average_ml_failure_probability)}</strong>
+                          </div>
+                          <div className="mini-row">
+                            <span>Proxy attention capture</span>
+                            <strong>
+                              {formatRatio(evaluation.summary.historical_proxy.attention_capture_rate)}
+                            </strong>
+                          </div>
+                          <div className="mini-row">
+                            <span>SOP version</span>
+                            <strong>{evaluation.sop_version}</strong>
                           </div>
                         </div>
-                      );
-                    })}
-                  </div>
-                </div>
+                      </div>
 
-                <div className="panel">
-                  <header className="panel-header">
-                    <h2 className="panel-title">Historical Proxy Validation</h2>
-                    <p className="panel-copy">
-                      `failure_within_24h` is validation only. It is never used as a
-                      prediction feature.
-                    </p>
-                  </header>
-                  <div className="panel-body mini-grid">
-                    <div className="mini-row">
-                      <span>Historical proxy labels present</span>
-                      <span>
-                        {evaluation.summary.historicalProxy.available ? "Yes" : "No"}
-                      </span>
-                    </div>
-                    <div className="mini-row">
-                      <span>Failure rows</span>
-                      <span>{evaluation.summary.historicalProxy.failureRows}</span>
-                    </div>
-                    <div className="mini-row">
-                      <span>Reject capture</span>
-                      <span>
-                        {evaluation.summary.historicalProxy.rejectCaptureRate ?? "-"}%
-                      </span>
-                    </div>
-                    <div className="mini-row">
-                      <span>Attention capture</span>
-                      <span>
-                        {evaluation.summary.historicalProxy.attentionCaptureRate ?? "-"}%
-                      </span>
-                    </div>
-                  </div>
-                </div>
-              </div>
-
-              <div className="panel">
-                <div className="panel-body">
-                  <div className="tabs">
-                    {[
-                      { key: "workbench", label: "Workbench" },
-                      { key: "review", label: "QA / QR Review" },
-                      { key: "plan", label: "Implementation Plan" },
-                      { key: "docs", label: "SOP & Policy" },
-                    ].map((tab) => (
-                      <button
-                        key={tab.key}
-                        className={`tab-button ${activeTab === tab.key ? "active" : ""}`}
-                        onClick={() => setActiveTab(tab.key as TabKey)}
-                        type="button"
-                      >
-                        {tab.label}
-                      </button>
-                    ))}
-                  </div>
-
-                  {activeTab === "workbench" ? (
-                    <div className="stack">
                       <div className="table-controls">
-                        <div>
-                          <h2 className="panel-title">Request Queue</h2>
-                          <p className="panel-copy">
-                            Sorted by highest risk first. The queue shows the first 100
-                            rows for quick review.
-                          </p>
-                        </div>
-                        <div className="field" style={{ minWidth: 220 }}>
-                          <label htmlFor="prediction-filter">Filter queue</label>
+                        <div className="field">
+                          <label htmlFor="prediction-filter">Prediction Filter</label>
                           <select
                             id="prediction-filter"
                             className="select"
@@ -506,13 +646,30 @@ export function ManufacturingQaWorkbench() {
                               setFilter(event.target.value as FilterValue)
                             }
                           >
-                            <option value="all">All predictions</option>
-                            {PREDICTION_ORDER.map((prediction) => (
-                              <option key={prediction} value={prediction}>
-                                {prediction}
+                            <option value="all">All requests</option>
+                            {PREDICTION_ORDER.map((value) => (
+                              <option key={value} value={value}>
+                                {value}
                               </option>
                             ))}
                           </select>
+                        </div>
+
+                        <div className="button-row">
+                          <button className="button secondary" onClick={() => setActiveTab("review")}>
+                            Open Review Form
+                          </button>
+                          <button
+                            className="button ghost"
+                            onClick={() =>
+                              downloadCsv(
+                                "history-export.csv",
+                                unparseCsv(buildHistoryExportRows(historyItems)),
+                              )
+                            }
+                          >
+                            Export History
+                          </button>
                         </div>
                       </div>
 
@@ -521,37 +678,37 @@ export function ManufacturingQaWorkbench() {
                           <thead>
                             <tr>
                               <th>Request</th>
-                              <th>Machine</th>
-                              <th>Mode</th>
                               <th>Prediction</th>
+                              <th>ML Failure</th>
                               <th>Risk</th>
-                              <th>Deviation</th>
+                              <th>Approvers</th>
                               <th />
                             </tr>
                           </thead>
                           <tbody>
-                            {rankedRows.slice(0, 100).map((row) => (
-                              <tr key={row.requestId}>
-                                <td>{row.requestId}</td>
+                            {rankedRows.map((row) => (
+                              <tr key={row.history_id}>
                                 <td>
-                                  {row.machineType}
+                                  <strong>{row.request_id}</strong>
                                   <span className="machine-meta">
-                                    Machine {row.machineId || "-"}
+                                    {row.machine_id} • {row.machine_type} • {row.operating_mode}
                                   </span>
                                 </td>
-                                <td>{row.operatingMode || "-"}</td>
                                 <td>
-                                  <span className={getPillClass(row.predictedDisposition)}>
-                                    {row.predictedDisposition}
+                                  <span className={getPillClass(row.predicted_disposition)}>
+                                    {row.predicted_disposition}
                                   </span>
                                 </td>
-                                <td>{row.overallRiskScore}</td>
-                                <td>{row.derivedDeviationType}</td>
+                                <td>{formatRatio(row.ml_failure_probability)}</td>
+                                <td>{row.overall_risk_score}</td>
+                                <td>{row.required_approvers.join(", ")}</td>
                                 <td>
                                   <button
                                     className="button ghost"
-                                    type="button"
-                                    onClick={() => setSelectedRequestId(row.requestId)}
+                                    onClick={() => {
+                                      setSelectedHistoryId(row.history_id);
+                                      setHistoryDetail(null);
+                                    }}
                                   >
                                     Inspect
                                   </button>
@@ -565,344 +722,381 @@ export function ManufacturingQaWorkbench() {
                       {selectedRow ? (
                         <div className="stack">
                           <div className="detail-grid">
-                            <div className="detail-card">
-                              <span>Prediction</span>
-                              <strong>{selectedRow.predictedDisposition}</strong>
-                            </div>
-                            <div className="detail-card">
+                            <article className="detail-card">
+                              <span>Deviation type</span>
+                              <strong>{selectedRow.derived_deviation_type}</strong>
+                            </article>
+                            <article className="detail-card">
                               <span>Approval likelihood</span>
-                              <strong>{selectedRow.approvalLikelihoodPct}%</strong>
-                            </div>
-                            <div className="detail-card">
-                              <span>Quality risk</span>
-                              <strong>{selectedRow.qualityRiskScore}</strong>
-                            </div>
-                            <div className="detail-card">
-                              <span>Safety risk</span>
-                              <strong>{selectedRow.safetyRiskScore}</strong>
-                            </div>
-                            <div className="detail-card">
-                              <span>Delivery risk</span>
-                              <strong>{selectedRow.deliveryRiskScore}</strong>
-                            </div>
+                              <strong>{selectedRow.approval_likelihood_pct}%</strong>
+                            </article>
+                            <article className="detail-card">
+                              <span>RUL</span>
+                              <strong>{formatNumber(selectedRow.rul_hours)} h</strong>
+                            </article>
+                            <article className="detail-card">
+                              <span>Hours since maintenance</span>
+                              <strong>
+                                {formatNumber(selectedRow.hours_since_maintenance)} h
+                              </strong>
+                            </article>
+                            <article className="detail-card">
+                              <span>Confidence</span>
+                              <strong>{selectedRow.prediction_confidence_pct}%</strong>
+                            </article>
                           </div>
 
                           <div className="split-grid">
                             <div className="stack">
-                              <div>
-                                <h3 className="section-heading">Derived deviation type</h3>
-                                <div className="reason-item">{selectedRow.derivedDeviationType}</div>
-                              </div>
-                              <div>
-                                <h3 className="section-heading">Required approvers</h3>
-                                <div className="chip-row">
-                                  {selectedRow.requiredApprovers.map((approver) => (
-                                    <span className="info-chip" key={approver}>
-                                      {approver}
-                                    </span>
-                                  ))}
-                                </div>
-                              </div>
-                              <div>
-                                <h3 className="section-heading">QA recommendation</h3>
-                                <div className="reason-item">{selectedRow.qaRecommendation}</div>
+                              <h3 className="section-heading">Trigger Reasons</h3>
+                              <div className="reason-list">
+                                {selectedRow.trigger_reasons.map((reason) => (
+                                  <div key={reason} className="reason-item">
+                                    {reason}
+                                  </div>
+                                ))}
                               </div>
                             </div>
+
                             <div className="stack">
-                              <div>
-                                <h3 className="section-heading">Rule trace</h3>
-                                <div className="reason-list">
-                                  {selectedRow.triggerReasons.map((reason) => (
-                                    <div className="reason-item" key={reason}>
-                                      {reason}
-                                    </div>
-                                  ))}
-                                </div>
-                              </div>
-                              <div>
-                                <h3 className="section-heading">Required controls</h3>
-                                <div className="control-list">
-                                  {selectedRow.recommendedControls.map((control) => (
-                                    <div className="control-item" key={control}>
-                                      {control}
-                                    </div>
-                                  ))}
-                                </div>
+                              <h3 className="section-heading">Recommended Controls</h3>
+                              <div className="control-list">
+                                {selectedRow.recommended_controls.map((control) => (
+                                  <div key={control} className="control-item">
+                                    {control}
+                                  </div>
+                                ))}
                               </div>
                             </div>
                           </div>
                         </div>
-                      ) : (
-                        <div className="empty-state">
-                          No request is selected yet. Upload a CSV and run screening to
-                          populate the review queue.
-                        </div>
-                      )}
+                      ) : null}
+                    </>
+                  ) : (
+                    <div className="empty-state">
+                      Run prediction on an operator CSV to populate the live workbench.
                     </div>
-                  ) : null}
+                  )}
+                </div>
+              ) : null}
 
-                  {activeTab === "review" ? (
-                    <div className="review-grid">
-                      <div className="stack">
-                        <div>
-                          <h2 className="panel-title">Final QA / QR Decision</h2>
-                          <p className="panel-copy">
-                            Human reviewers can approve, conditionally approve, reject,
-                            or send back the request regardless of the predicted outcome.
-                          </p>
+              {activeTab === "review" ? (
+                <div className="review-grid">
+                  <div className="stack">
+                    <h3 className="section-heading">Current Request</h3>
+                    {activePrediction ? (
+                      <>
+                        <div className="subpanel stack-sm">
+                          <span className={getPillClass(activePrediction.predicted_disposition)}>
+                            {activePrediction.predicted_disposition}
+                          </span>
+                          <strong>{activePrediction.request_id}</strong>
+                          <span className="micro-copy">
+                            {activePrediction.machine_id} • {activePrediction.machine_type} •{" "}
+                            {formatDate(activePrediction.timestamp)}
+                          </span>
+                          <p className="panel-copy">{activePrediction.qa_recommendation}</p>
                         </div>
 
-                        {selectedRow ? (
-                          <>
-                            <div className="field-grid">
-                              <div className="field">
-                                <label htmlFor="reviewer-role">Reviewer role</label>
-                                <select
-                                  id="reviewer-role"
-                                  className="select"
-                                  value={reviewerRole}
-                                  onChange={(event) =>
-                                    setReviewerRole(
-                                      event.target.value as "QA Reviewer" | "QR Reviewer",
-                                    )
-                                  }
-                                >
-                                  <option value="QA Reviewer">QA Reviewer</option>
-                                  <option value="QR Reviewer">QR Reviewer</option>
-                                </select>
-                              </div>
-                              <div className="field">
-                                <label htmlFor="final-decision">Final decision</label>
-                                <select
-                                  id="final-decision"
-                                  className="select"
-                                  value={finalDecision}
-                                  onChange={(event) =>
-                                    setFinalDecision(event.target.value as FinalDecision)
-                                  }
-                                >
-                                  {FINAL_DECISION_OPTIONS.map((option) => (
-                                    <option key={option} value={option}>
-                                      {option}
-                                    </option>
-                                  ))}
-                                </select>
-                              </div>
-                            </div>
+                        <div className="chip-row">
+                          {activePrediction.required_approvers.map((approver) => (
+                            <span key={approver} className="info-chip">
+                              {approver}
+                            </span>
+                          ))}
+                        </div>
 
-                            <div className="status">
-                              <span className={getPillClass(selectedRow.predictedDisposition)}>
-                                {selectedRow.predictedDisposition}
+                        <pre className="code-block">
+                          {JSON.stringify(activePrediction.input_payload, null, 2)}
+                        </pre>
+                      </>
+                    ) : (
+                      <div className="empty-state">
+                        Select a prediction or open a history item to review it.
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="stack">
+                    <div className="field">
+                      <label htmlFor="reviewer-role">Reviewer Role</label>
+                      <select
+                        id="reviewer-role"
+                        className="select"
+                        value={reviewerRole}
+                        onChange={(event) =>
+                          setReviewerRole(event.target.value as ReviewerRole)
+                        }
+                      >
+                        <option value="QA Reviewer">QA Reviewer</option>
+                        <option value="QR Reviewer">QR Reviewer</option>
+                      </select>
+                    </div>
+
+                    <div className="field">
+                      <label htmlFor="final-decision">Final Decision</label>
+                      <select
+                        id="final-decision"
+                        className="select"
+                        value={finalDecision}
+                        onChange={(event) =>
+                          setFinalDecision(event.target.value as FinalDecision)
+                        }
+                      >
+                        {FINAL_DECISION_OPTIONS.map((option) => (
+                          <option key={option} value={option}>
+                            {option}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div className="field">
+                      <label htmlFor="decision-reason">Decision Reason</label>
+                      <textarea
+                        id="decision-reason"
+                        className="textarea"
+                        value={decisionReason}
+                        onChange={(event) => setDecisionReason(event.target.value)}
+                      />
+                    </div>
+
+                    <div className="field">
+                      <label htmlFor="conditions">Conditions or Controls</label>
+                      <textarea
+                        id="conditions"
+                        className="textarea"
+                        value={conditionsOrControls}
+                        onChange={(event) => setConditionsOrControls(event.target.value)}
+                      />
+                    </div>
+
+                    <div className="button-row">
+                      <button
+                        className="button"
+                        disabled={isSavingDecision || !activePrediction}
+                        onClick={handleSaveDecision}
+                      >
+                        {isSavingDecision ? "Saving..." : "Store QA Decision"}
+                      </button>
+                      <button
+                        className="button ghost"
+                        disabled={!activePrediction}
+                        onClick={() => activePrediction && handleOpenHistory(activePrediction.history_id)}
+                      >
+                        Open Stored Record
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              ) : null}
+
+              {activeTab === "history" ? (
+                <div className="stack">
+                  <div className="table-controls">
+                    <div className="field">
+                      <label>Persisted Requests</label>
+                      <p className="micro-copy">
+                        Inputs, predictions, and QA decisions stored in SQLite.
+                      </p>
+                    </div>
+                    <div className="button-row">
+                      <button className="button secondary" onClick={refreshHistory}>
+                        Refresh History
+                      </button>
+                      <button
+                        className="button ghost"
+                        onClick={() =>
+                          downloadCsv(
+                            "qa-history.csv",
+                            unparseCsv(buildHistoryExportRows(historyItems)),
+                          )
+                        }
+                      >
+                        Export QA History
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="table-wrap">
+                    <table className="data-table">
+                      <thead>
+                        <tr>
+                          <th>Request</th>
+                          <th>Prediction</th>
+                          <th>Final decision</th>
+                          <th>Risk</th>
+                          <th />
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {historyItems.map((item) => (
+                          <tr key={item.history_id}>
+                            <td>
+                              <strong>{item.request_id}</strong>
+                              <span className="machine-meta">
+                                {item.machine_id} • {formatDate(item.created_at)}
                               </span>
-                              <span>
-                                Request {selectedRow.requestId} | Risk{" "}
-                                {selectedRow.overallRiskScore}
+                            </td>
+                            <td>
+                              <span className={getPillClass(item.predicted_disposition)}>
+                                {item.predicted_disposition}
                               </span>
-                            </div>
-
-                            <div className="field">
-                              <label htmlFor="decision-reason">Decision reason</label>
-                              <textarea
-                                id="decision-reason"
-                                className="textarea"
-                                value={decisionReason}
-                                onChange={(event) => setDecisionReason(event.target.value)}
-                              />
-                            </div>
-
-                            <div className="field">
-                              <label htmlFor="conditions">Conditions / controls</label>
-                              <textarea
-                                id="conditions"
-                                className="textarea"
-                                value={conditionsOrControls}
-                                onChange={(event) =>
-                                  setConditionsOrControls(event.target.value)
-                                }
-                              />
-                            </div>
-
-                            <div className="button-row">
-                              <button className="button" type="button" onClick={handleCaptureDecision}>
-                                Record QA / QR Decision
-                              </button>
+                            </td>
+                            <td>
+                              {item.qa_decision_payload ? (
+                                <span className={getPillClass(item.qa_decision_payload.final_decision)}>
+                                  {item.qa_decision_payload.final_decision}
+                                </span>
+                              ) : (
+                                <span className="pill outline">Pending review</span>
+                              )}
+                            </td>
+                            <td>{item.overall_risk_score}</td>
+                            <td>
                               <button
-                                className="button secondary"
-                                type="button"
-                                disabled={reviewLog.length === 0}
-                                onClick={() =>
-                                  downloadCsv(
-                                    "qa-review-log.csv",
-                                    unparseCsv(reviewLog),
-                                  )
-                                }
+                                className="button ghost"
+                                disabled={isLoadingHistoryDetail}
+                                onClick={() => handleOpenHistory(item.history_id)}
                               >
-                                Download review log
+                                {isLoadingHistoryDetail && selectedHistoryId === item.history_id
+                                  ? "Loading..."
+                                  : "Open"}
                               </button>
-                            </div>
-                          </>
-                        ) : (
-                          <div className="empty-state">
-                            Inspect a request from the workbench tab to enable final
-                            reviewer actions.
-                          </div>
-                        )}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+
+                  {historyDetail ? (
+                    <div className="split-grid">
+                      <div className="stack">
+                        <h3 className="section-heading">Stored Input</h3>
+                        <pre className="code-block">
+                          {JSON.stringify(historyDetail.input_payload, null, 2)}
+                        </pre>
                       </div>
 
                       <div className="stack">
-                        <div>
-                          <h2 className="panel-title">Session Audit Log</h2>
-                          <p className="panel-copy">
-                            This captures final reviewer decisions for the current
-                            browser session.
-                          </p>
-                        </div>
+                        <h3 className="section-heading">Stored Prediction</h3>
+                        <pre className="code-block">
+                          {JSON.stringify(historyDetail.prediction_payload, null, 2)}
+                        </pre>
+                      </div>
 
-                        <div className="button-row">
-                          <button
-                            className="button secondary"
-                            type="button"
-                            disabled={rows.length === 0}
-                            onClick={() =>
-                              downloadCsv(
-                                "screening-results.csv",
-                                unparseCsv(
-                                  rows.map((row) => ({
-                                    requestId: row.requestId,
-                                    machineId: row.machineId,
-                                    machineType: row.machineType,
-                                    predictedDisposition: row.predictedDisposition,
-                                    overallRiskScore: row.overallRiskScore,
-                                    derivedDeviationType: row.derivedDeviationType,
-                                    requiredApprovers: row.requiredApprovers.join(" | "),
-                                    triggerReasons: row.triggerReasons.join(" | "),
-                                    recommendedControls:
-                                      row.recommendedControls.join(" | "),
-                                  })),
-                                ),
-                              )
-                            }
-                          >
-                            Download screening results
-                          </button>
-                        </div>
-
-                        {reviewLog.length === 0 ? (
-                          <div className="empty-state">
-                            No reviewer actions have been captured yet.
-                          </div>
-                        ) : (
-                          <div className="review-log">
-                            {reviewLog.map((entry, index) => (
-                              <div className="log-entry" key={`${entry.requestId}-${index}`}>
-                                <div className="button-row" style={{ justifyContent: "space-between" }}>
-                                  <strong>{entry.requestId}</strong>
-                                  <span className={getPillClass(entry.finalDecision)}>
-                                    {entry.finalDecision}
-                                  </span>
-                                </div>
-                                <p className="micro-copy">
-                                  {entry.reviewerRole} | Predicted {entry.predictedDisposition} | Risk{" "}
-                                  {entry.overallRiskScore}
-                                </p>
-                              </div>
-                            ))}
-                          </div>
-                        )}
+                      <div className="stack">
+                        <h3 className="section-heading">QA Decision</h3>
+                        <pre className="code-block">
+                          {JSON.stringify(historyDetail.qa_decision_payload, null, 2)}
+                        </pre>
                       </div>
                     </div>
-                  ) : null}
-
-                  {activeTab === "plan" ? (
-                    <div className="plan-grid">
-                      {[
-                        {
-                          title: "1. Intake",
-                          body:
-                            "Operator uploads a telemetry CSV and adds batch context such as plant, line, duration, and justification.",
-                        },
-                        {
-                          title: "2. Screening agent",
-                          body:
-                            "A deterministic TypeScript engine evaluates each row against SOP bands for quality, safety, and delivery exposure.",
-                        },
-                        {
-                          title: "3. Human-in-loop review",
-                          body:
-                            "QA inspects the prediction, rule trace, and controls while QR keeps final authority to proceed or reject.",
-                        },
-                        {
-                          title: "4. Auditability",
-                          body:
-                            "The workbench exports both screening results and final review decisions as CSV artifacts.",
-                        },
-                      ].map((step) => (
-                        <div className="plan-card" key={step.title}>
-                          <h3 className="section-heading">{step.title}</h3>
-                          <p className="micro-copy">{step.body}</p>
-                        </div>
-                      ))}
+                  ) : (
+                    <div className="empty-state">
+                      Open any row from the persisted history table to inspect the full
+                      request payload, model prediction, and QA decision record.
                     </div>
-                  ) : null}
+                  )}
+                </div>
+              ) : null}
 
-                  {activeTab === "docs" ? (
-                    <div className="doc-grid">
-                      <div className="doc-card">
-                        <h3 className="section-heading">Proxy SOP thresholds</h3>
-                        <div className="reason-list">
-                          {RULEBOOK_ROWS.map((rule) => (
-                            <div className="reason-item" key={rule.metric}>
-                              <strong>{rule.metric}</strong>
-                              <p className="micro-copy">
-                                Caution: {rule.cautionBand}
-                                <br />
-                                Reject / hold: {rule.rejectBand}
-                                <br />
-                                {rule.operationalMeaning}
-                              </p>
-                            </div>
-                          ))}
-                        </div>
+              {activeTab === "policy" ? (
+                <div className="stack">
+                  <div className="summary-grid">
+                    <div className="subpanel mini-grid">
+                      <div className="mini-row">
+                        <span>Model version</span>
+                        <strong>{modelSummary?.model_version ?? "—"}</strong>
                       </div>
-                      <div className="doc-card">
-                        <h3 className="section-heading">Approval routing</h3>
-                        <div className="reason-list">
-                          {APPROVER_ROUTE_MATRIX.map((route) => (
-                            <div className="reason-item" key={route.deviationType}>
-                              <strong>{route.deviationType}</strong>
-                              <p className="micro-copy">
-                                Route: {route.approvalRoute}
-                                <br />
-                                Trigger: {route.trigger}
-                              </p>
-                            </div>
-                          ))}
-                        </div>
+                      <div className="mini-row">
+                        <span>Training source</span>
+                        <strong>{modelSummary?.training_source ?? "—"}</strong>
+                      </div>
+                      <div className="mini-row">
+                        <span>Accuracy</span>
+                        <strong>{formatRatio(modelSummary?.metrics.accuracy ?? null)}</strong>
+                      </div>
+                      <div className="mini-row">
+                        <span>ROC AUC</span>
+                        <strong>{formatRatio(modelSummary?.metrics.roc_auc ?? null)}</strong>
                       </div>
                     </div>
+
+                    <div className="subpanel mini-grid">
+                      <div className="mini-row">
+                        <span>SOP version</span>
+                        <strong>{config?.metadata.version ?? "—"}</strong>
+                      </div>
+                      <div className="mini-row">
+                        <span>Updated</span>
+                        <strong>{formatDate(config?.metadata.updated_at)}</strong>
+                      </div>
+                      <div className="mini-row">
+                        <span>Negative / positive rows</span>
+                        <strong>
+                          {modelSummary?.class_balance.negative ?? 0} /{" "}
+                          {modelSummary?.class_balance.positive ?? 0}
+                        </strong>
+                      </div>
+                      <div className="mini-row">
+                        <span>Feedback rows</span>
+                        <strong>{modelSummary?.feedback_rows ?? 0}</strong>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="field">
+                    <label htmlFor="config-editor">SOP JSON Editor</label>
+                    <textarea
+                      id="config-editor"
+                      className="textarea code-input"
+                      value={configEditor}
+                      onChange={(event) => setConfigEditor(event.target.value)}
+                    />
+                  </div>
+
+                  <div className="button-row">
+                    <button className="button" disabled={isSavingConfig} onClick={handleSaveConfig}>
+                      {isSavingConfig ? "Saving..." : "Save SOP JSON"}
+                    </button>
+                  </div>
+
+                  {config ? (
+                    <>
+                      <div className="metric-grid">
+                        {Object.entries(config.metrics).map(([key, metric]) => (
+                          <article key={key} className="metric-card">
+                            <span className="stat-label">{metric.label}</span>
+                            <h3>{key}</h3>
+                            <p className="micro-copy">
+                              Warn: {metric.warning_min ?? "—"} / {metric.warning_max ?? "—"}{" "}
+                              • Reject: {metric.reject_min ?? "—"} / {metric.reject_max ?? "—"}{" "}
+                              {metric.units}
+                            </p>
+                            <p className="micro-copy">
+                              Risk mix: Q {metric.risk.quality} • S {metric.risk.safety} • D{" "}
+                              {metric.risk.delivery}
+                            </p>
+                          </article>
+                        ))}
+                      </div>
+
+                      <div className="route-grid">
+                        {Object.entries(config.routing).map(([routeKey, approvers]) => (
+                          <article key={routeKey} className="route-card">
+                            <h3>{routeKey}</h3>
+                            <p className="micro-copy">{approvers.join(" → ")}</p>
+                          </article>
+                        ))}
+                      </div>
+                    </>
                   ) : null}
                 </div>
-              </div>
-            </>
-          ) : (
-            <div className="panel">
-              <header className="panel-header">
-                <h2 className="panel-title">Awaiting Input</h2>
-                <p className="panel-copy">
-                  Once you upload the operator CSV and run screening, this area will
-                  show the approval summary, request queue, reviewer workspace, and
-                  SOP documentation.
-                </p>
-              </header>
-              <div className="panel-body">
-                <div className="empty-state">
-                  Recommended first step: upload
-                  <code> predictive_maintenance_v3.csv </code>
-                  and keep the default context values to see the end-to-end flow.
-                </div>
-              </div>
+              ) : null}
             </div>
-          )}
+          </div>
         </div>
       </section>
     </main>

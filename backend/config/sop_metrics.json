@@ -1,0 +1,201 @@
+{
+  "metadata": {
+    "version": "2026.04.10",
+    "title": "Manufacturing Deviation Proxy SOP",
+    "owner": "QA Systems",
+    "updated_at": "2026-04-10T00:00:00Z"
+  },
+  "approval_policy": {
+    "approve_max_risk": 34,
+    "review_min_risk": 35,
+    "reject_min_risk": 68,
+    "review_failure_probability": 0.38,
+    "reject_failure_probability": 0.72,
+    "justification_min_length": 28
+  },
+  "weights": {
+    "quality": 0.4,
+    "safety": 0.35,
+    "delivery": 0.25,
+    "sop_risk": 0.55,
+    "ml_failure": 0.45
+  },
+  "metrics": {
+    "vibration_rms": {
+      "label": "Vibration RMS",
+      "units": "mm/s",
+      "warning_min": 2.9,
+      "reject_min": 4.0,
+      "risk": {
+        "quality": 18,
+        "safety": 12,
+        "delivery": 8
+      },
+      "controls": [
+        "Perform alignment and bearing check before the next batch release.",
+        "Increase in-process vibration logging to every 15 minutes."
+      ]
+    },
+    "temperature_motor": {
+      "label": "Motor Temperature",
+      "units": "C",
+      "warning_min": 67,
+      "reject_min": 80,
+      "risk": {
+        "quality": 12,
+        "safety": 20,
+        "delivery": 8
+      },
+      "controls": [
+        "Verify cooling circuit and isolate the machine if temperature keeps rising.",
+        "Require QA thermal sign-off before restart."
+      ]
+    },
+    "current_phase_avg": {
+      "label": "Current Phase Average",
+      "units": "A",
+      "warning_min": 15.5,
+      "reject_min": 20.0,
+      "risk": {
+        "quality": 10,
+        "safety": 14,
+        "delivery": 10
+      },
+      "controls": [
+        "Inspect load imbalance and verify motor protection relays.",
+        "Route the request to engineering for electrical review."
+      ]
+    },
+    "pressure_level": {
+      "label": "Pressure Level",
+      "units": "bar",
+      "warning_min": 18,
+      "warning_max": 125,
+      "reject_min": 15,
+      "reject_max": 140,
+      "risk": {
+        "quality": 14,
+        "safety": 18,
+        "delivery": 8
+      },
+      "controls": [
+        "Check calibration and verify process stability with QA before continuation.",
+        "Stop batch release if pressure exceeds the critical band."
+      ]
+    },
+    "hours_since_maintenance": {
+      "label": "Hours Since Maintenance",
+      "units": "h",
+      "warning_min": 415,
+      "reject_min": 480,
+      "risk": {
+        "quality": 10,
+        "safety": 8,
+        "delivery": 16
+      },
+      "controls": [
+        "Schedule maintenance before the next planned production window.",
+        "Require engineering sign-off for any maintenance deferral."
+      ]
+    },
+    "rul_hours": {
+      "label": "Remaining Useful Life",
+      "units": "h",
+      "warning_max": 24,
+      "reject_max": 12,
+      "risk": {
+        "quality": 10,
+        "safety": 10,
+        "delivery": 18
+      },
+      "controls": [
+        "Prepare spare parts and maintenance crew before approving continuation.",
+        "Reject routine continuation if RUL falls inside the critical band."
+      ]
+    }
+  },
+  "context_rules": {
+    "continue_batch": {
+      "extra_risk": {
+        "quality": 4,
+        "safety": 2,
+        "delivery": 4
+      },
+      "approvers": [
+        "Production Supervisor",
+        "QA Reviewer"
+      ]
+    },
+    "temporary_override": {
+      "extra_risk": {
+        "quality": 10,
+        "safety": 8,
+        "delivery": 8
+      },
+      "approvers": [
+        "Production Supervisor",
+        "QA Reviewer",
+        "Engineering"
+      ],
+      "controls": [
+        "Document the override identifier and expiration in the batch record."
+      ]
+    },
+    "maintenance_deferral": {
+      "extra_risk": {
+        "quality": 8,
+        "safety": 8,
+        "delivery": 14
+      },
+      "approvers": [
+        "Production Supervisor",
+        "Engineering",
+        "QA Reviewer",
+        "QR Reviewer"
+      ],
+      "controls": [
+        "Open a formal maintenance deferral record linked to the batch."
+      ]
+    },
+    "hold_release": {
+      "extra_risk": {
+        "quality": 6,
+        "safety": 18,
+        "delivery": 10
+      },
+      "approvers": [
+        "QA Reviewer",
+        "QR Reviewer",
+        "Engineering",
+        "EHS"
+      ],
+      "controls": [
+        "Place the batch on release hold until the deviation is dispositioned."
+      ]
+    }
+  },
+  "routing": {
+    "within_sop": [
+      "Production Supervisor",
+      "QA Reviewer"
+    ],
+    "process_parameter_deviation": [
+      "Production Supervisor",
+      "QA Reviewer",
+      "QR Reviewer",
+      "Engineering"
+    ],
+    "maintenance_deferral": [
+      "Production Supervisor",
+      "Engineering",
+      "QA Reviewer",
+      "QR Reviewer"
+    ],
+    "batch_release_hold": [
+      "QA Reviewer",
+      "QR Reviewer",
+      "Engineering",
+      "EHS"
+    ]
+  }
+}

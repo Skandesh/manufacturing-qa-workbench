@@ -173,6 +173,11 @@ pre {
   gap: 16px;
 }
 
+.stack-sm {
+  display: grid;
+  gap: 10px;
+}
+
 .field-grid {
   display: grid;
   gap: 14px;
@@ -220,6 +225,13 @@ pre {
   color: var(--muted);
   font-size: 0.78rem;
   line-height: 1.5;
+}
+
+.subpanel {
+  padding: 16px;
+  border-radius: 18px;
+  border: 1px solid rgba(47, 64, 82, 0.1);
+  background: rgba(255, 255, 255, 0.76);
 }
 
 .evidence-toggle {
@@ -603,6 +615,46 @@ pre {
   background: rgba(255, 255, 255, 0.56);
 }
 
+.code-block,
+.code-input {
+  width: 100%;
+  margin: 0;
+  border: 1px solid rgba(31, 35, 32, 0.14);
+  border-radius: 20px;
+  background: #192126;
+  color: #f8f2e6;
+  padding: 18px;
+  overflow: auto;
+  line-height: 1.6;
+  font-size: 0.82rem;
+}
+
+.code-input {
+  min-height: 280px;
+  resize: vertical;
+}
+
+.metric-grid,
+.route-grid {
+  display: grid;
+  gap: 16px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.metric-card,
+.route-card {
+  padding: 18px;
+  border-radius: 20px;
+  border: 1px solid rgba(47, 64, 82, 0.1);
+  background: rgba(255, 255, 255, 0.76);
+}
+
+.metric-card h3,
+.route-card h3 {
+  margin: 8px 0 10px;
+  font-size: 1rem;
+}
+
 @media (max-width: 1200px) {
   .layout-grid,
   .hero-layout,
@@ -618,6 +670,11 @@ pre {
 
   .detail-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .metric-grid,
+  .route-grid {
+    grid-template-columns: 1fr;
   }
 }
 

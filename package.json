@@ -3,15 +3,20 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
-    "dev": "next dev",
+    "dev": "concurrently -k -n frontend,backend -c auto \"npm:dev:frontend\" \"npm:dev:backend\"",
+    "dev:frontend": "sh -c 'next dev --port ${FRONTEND_PORT:-3000}'",
+    "dev:backend": "sh -c 'bash backend/scripts/with_venv.sh python -m uvicorn app.main:app --app-dir backend --reload --host 0.0.0.0 --port ${BACKEND_PORT:-8000}'",
     "build": "next build",
     "start": "next start",
     "lint": "eslint .",
-    "test": "vitest run",
+    "test": "npm run test:frontend && npm run test:backend",
+    "test:frontend": "vitest run",
+    "test:backend": "bash backend/scripts/with_venv.sh python -m unittest discover -s backend/tests",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
     "next": "16.2.3",
+    "papaparse": "^5.5.3",
     "react": "19.2.4",
     "react-dom": "19.2.4"
   },
@@ -20,6 +25,7 @@
     "@types/papaparse": "^5.5.2",
     "@types/react": "^19",
     "@types/react-dom": "^19",
+    "concurrently": "^9.2.1",
     "eslint": "^9",
     "eslint-config-next": "16.2.3",
     "typescript": "^5",
