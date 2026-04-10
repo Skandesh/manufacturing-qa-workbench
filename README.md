@@ -1,36 +1,121 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# Manufacturing QA Workbench
 
-## Getting Started
+Deterministic manufacturing deviation screening and QA/QR approval review built with Next.js.
 
-First, run the development server:
+This repository is a clean standalone version of the manufacturing approval flow, extracted from a larger application so it can be shared, reviewed, and deployed independently.
 
-```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
+## What it does
+
+- accepts operator telemetry as CSV input
+- applies a rule-based SOP and safety screening
+- predicts one of:
+  - `Likely Approve`
+  - `Proceed with Conditions`
+  - `Likely Reject`
+- lets QA or QR record the final decision
+- exports both screening results and review decisions as CSV
+
+## Important design choice
+
+This app is intentionally **not** built with Streamlit or Gradio.
+
+It uses:
+
+- **Next.js App Router**
+- **React**
+- **TypeScript**
+- **Papaparse** for CSV parsing
+- **Vitest** for rule-engine tests
+
+## Why this is explainable
+
+The screening engine is fully deterministic and document-based.
+
+It checks:
+
+- vibration
+- motor temperature
+- current draw
+- pressure level
+- hours since maintenance
+- remaining useful life
+- evidence completeness
+- operator justification completeness
+
+Every result includes:
+
+- risk scores
+- predicted disposition
+- required approvers
+- rule trace
+- recommended controls
+
+## Project structure
+
+```text
+app/
+  api/evaluate/route.ts      # API route for CSV evaluation
+  page.tsx                   # App entry
+  page-client.tsx            # Main workbench UI
+lib/
+  approval-engine.ts         # Deterministic SOP screening engine
+  approval-engine.test.ts    # Unit tests
+  csv.ts                     # CSV parse / export helpers
+docs/
+  APPROACH.md                # Short design explanation
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+## Quick start
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+```bash
+npm install
+npm run dev
+```
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+Open:
 
-## Learn More
+[http://localhost:3000](http://localhost:3000)
 
-To learn more about Next.js, take a look at the following resources:
+## Test and lint
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+```bash
+npm run lint
+npm run test
+```
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+## Example input columns
 
-## Deploy on Vercel
+The workbench expects CSV fields similar to:
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+```text
+timestamp,machine_id,machine_type,vibration_rms,temperature_motor,current_phase_avg,pressure_level,rpm,operating_mode,hours_since_maintenance,ambient_temp,rul_hours,failure_within_24h,failure_type,estimated_repair_cost
+```
 
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+## API usage
+
+POST `/api/evaluate`
+
+Example payload:
+
+```json
+{
+  "csvText": "timestamp,machine_id,machine_type,...",
+  "context": {
+    "plant": "Plant-01",
+    "line": "Line-A",
+    "batchId": "BATCH-101",
+    "productFamily": "Valve",
+    "requestedDurationHours": 4,
+    "evidenceAttached": true,
+    "operatorJustification": "Operator requests limited continuation while maintenance team prepares intervention.",
+    "requestedAction": "continue_batch"
+  },
+  "includeRows": true
+}
+```
+
+## Notes
+
+- `failure_within_24h` is used only for validation metrics, not as a prediction feature.
+- QA and QR can override the predicted outcome and record the final decision.
+- This is a proxy SOP implementation and should be reviewed by real plant SMEs before production use.
